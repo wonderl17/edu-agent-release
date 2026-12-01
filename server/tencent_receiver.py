@@ -30,6 +30,13 @@ PROTOCOL='teaching-production-ci-v1';SOURCE='shukezhinao/edu-agent'
 MAX_BUNDLE=8*1024**3;MAX_DIAGNOSTICS=5*1024**2;MAX_IMAGES=32*1024**3;MAX_WEB=512*1024**2
 MAX_RELAY=5*1024**3
 DOCKER=['/usr/bin/docker','--host','unix:///var/run/docker.sock']
+EXAM_BINDING=Path('/etc/past-exam-bot/dot-preflight.json')
+EXAM_WORKER_LOCK=Path('/var/lib/past-exam-bot/dot-preflight.lock')
+EXAM_GATEWAY_MOUNT='/run/shukezhinao-preflight-web'
+EXAM_GATEWAY_SOURCE='/var/lib/shukezhinao-preflight-web/socket'
+EXAM_IMPORTER='/app/apps/api/dist/past-exam-transfer.mjs'
+EXAM_IMAGE_REF=r'docker\.cnb\.cool/shukezhinao/edu-agent-cloud-build/api@sha256:[0-9a-f]{64}'
+EXAM_PINS={'api_image','api_image_id','api_revision','importer_sha256'}
 phase='protocol';run_dir=None;ops=None
 timing_rows=[];timing_started=None;phase_started=None;maintenance_started=None
 client_done=threading.Event();client_cancelled=threading.Event();client_reason=None;monitor_thread=None;rolling_back=False
@@ -472,6 +479,96 @@ def read_state(name):
  if not path.exists():return{}
  private(path);return decode(path.read_bytes())
 
+def exam_mount_attached(api):
+ mounts=[mount for mount in api.get('Mounts',[]) if mount.get('Destination')==EXAM_GATEWAY_MOUNT]
+ if not mounts and not(EXAM_BINDING.exists() or EXAM_BINDING.is_symlink()):return False
+ require(len(mounts)==1 and mounts[0].get('Type')=='bind' and mounts[0].get('Source')==EXAM_GATEWAY_SOURCE and
+         mounts[0].get('RW')is False,'EXAM_PREFLIGHT_GATEWAY_MOUNT_CHANGED')
+ return True
+
+def exam_config():
+ path=EXAM_BINDING;parent=path.parent
+ try:
+  private(path)
+  info=parent.lstat()
+  require(parent.resolve()==parent and stat.S_ISDIR(info.st_mode) and info.st_uid==info.st_gid==0 and
+          info.st_mode&0o022==0 and path.stat().st_size<=8192,'EXAM_PREFLIGHT_BINDING_UNSAFE')
+  config=decode(path.read_bytes())
+ except OSError:raise Refused('EXAM_PREFLIGHT_BINDING_UNAVAILABLE')from None
+ require(isinstance(config,dict) and set(config)==EXAM_PINS|{'owner_email','db_password'} and
+         all(isinstance(value,str) for value in config.values()),'EXAM_PREFLIGHT_BINDING_UNSAFE')
+ return config
+
+def exam_importer_hash(argv):
+ output=command(DOCKER+argv+['/usr/bin/sha256sum',EXAM_IMPORTER],timeout=15)
+ match=re.fullmatch(rb'([0-9a-f]{64})  '+re.escape(EXAM_IMPORTER.encode())+rb'\n',output)
+ require(match is not None,'EXAM_PREFLIGHT_IMPORTER_UNVERIFIED')
+ return match[1].decode('ascii')
+
+def exam_pins(ref,image_id,revision,importer):
+ require(re.fullmatch(EXAM_IMAGE_REF,ref) and re.fullmatch('sha256:[0-9a-f]{64}',image_id) and
+         re.fullmatch('[0-9a-f]{40}',revision) and re.fullmatch('[0-9a-f]{64}',importer),
+         'EXAM_PREFLIGHT_ARTIFACT_UNVERIFIED')
+ return dict(api_image=ref,api_image_id=image_id,api_revision=revision,importer_sha256=importer)
+
+def live_exam_pins(api,revision,image_id):
+ require(exam_mount_attached(api),'EXAM_PREFLIGHT_GATEWAY_MOUNT_CHANGED')
+ labels=api.get('Config',{}).get('Labels',{})
+ identity=api.get('Id','')
+ require(re.fullmatch('[0-9a-f]{64}',identity) and api.get('State',{}).get('Running') is True and
+         api.get('Image')==image_id and labels.get('com.docker.compose.project')==PROJECT and
+         labels.get('com.docker.compose.service')=='api' and labels.get('org.opencontainers.image.revision')==revision,
+         'EXAM_PREFLIGHT_RUNNING_API_MISMATCH')
+ return exam_pins(api['Config'].get('Image',''),image_id,revision,exam_importer_hash(['exec',identity]))
+
+def exam_expected_current(value,api):
+ if not exam_mount_attached(api):return None
+ receipt=read_state('last-success.json')
+ verification=receipt.get('verification',{})
+ require(receipt.get('status')=='deployed' and receipt.get('sourceSha')==value['buildSha'] and
+         receipt.get('version')==value['version'] and verification.get('healthy') is True,
+         'EXAM_PREFLIGHT_PREVIOUS_RECEIPT_MISMATCH')
+ return live_exam_pins(api,value['buildSha'],verification.get('images',{}).get('api',{}).get('targetId',''))
+
+def verify_exam_binding(expected):
+ config=exam_config()
+ require(all(config[key]==value for key,value in expected.items()),'EXAM_PREFLIGHT_BINDING_MISMATCH')
+
+def prepare_exam_binding(value,before,h,manifest,proofs):
+ previous=exam_expected_current(value,before['api'])
+ if previous is None:return None
+ verify_exam_binding(previous)
+ ref=manifest['images']['api']['tag'];image_id=proofs['api']['targetId']
+ require(re.fullmatch(EXAM_IMAGE_REF,ref) and re.fullmatch('sha256:[0-9a-f]{64}',image_id),
+         'EXAM_PREFLIGHT_ARTIFACT_UNVERIFIED')
+ importer=exam_importer_hash(['run','--rm','--pull','never','--network','none','--read-only',
+                             '--user','65534:65534','--cap-drop','ALL','--security-opt','no-new-privileges',
+                             '--memory','64m','--pids-limit','16','--entrypoint','/usr/bin/env',image_id])
+ return previous,exam_pins(ref,image_id,h['sourceSha'],importer)
+
+def apply_exam_binding(expected,alternate):
+ fd=os.open(EXAM_WORKER_LOCK,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+ with os.fdopen(fd,'rb') as lock:
+  info=os.fstat(lock.fileno())
+  require(stat.S_ISREG(info.st_mode) and info.st_uid==info.st_gid==0 and stat.S_IMODE(info.st_mode)==0o600,
+          'EXAM_PREFLIGHT_WORKER_LOCK_UNSAFE')
+  deadline=time.monotonic()+15
+  while True:
+   try:fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB);break
+   except BlockingIOError:
+    require(time.monotonic()<deadline,'EXAM_PREFLIGHT_WORKER_BUSY');time.sleep(.2)
+  current=exam_config();observed={key:current[key] for key in EXAM_PINS}
+  require(observed in (expected,alternate),'EXAM_PREFLIGHT_BINDING_CHANGED')
+  if observed!=expected:
+   atomic(EXAM_BINDING,{**current,**expected});sync_directory(EXAM_BINDING.parent)
+  verify_exam_binding(expected)
+
+def bind_exam_to_live(expected,alternate):
+ api=ops.inspect()['api']
+ require(live_exam_pins(api,expected['api_revision'],expected['api_image_id'])==expected,
+         'EXAM_PREFLIGHT_ARTIFACT_MISMATCH')
+ apply_exam_binding(expected,alternate)
+
 def optional_record(path):
  # Unlike a best-effort log read, a missing symlink is an identity failure.
  if not(path.exists()or path.is_symlink()):return None
@@ -503,6 +600,8 @@ def verified_receipt(identity,receipt):
  for service,kind in(('api','api'),('worker-general','worker'),('worker-ppt','worker')):
   proof=proofs[kind];require(isinstance(proof,dict)and isinstance(proof.get('targetId'),str)and
                            containers[service]['Image']==proof['targetId'],'RUNNING_IMAGE_ID_MISMATCH')
+ exam_bound=exam_mount_attached(containers['api'])
+ if exam_bound:verify_exam_binding(live_exam_pins(containers['api'],identity['sourceSha'],proofs['api']['targetId']))
  target=RELEASES/identity['sourceSha']/identity['bundleSha256']
  mounts=[mount for mount in containers['web'].get('Mounts',[])if mount.get('Destination')=='/usr/share/nginx/html']
  require(len(mounts)==1 and mounts[0].get('Source')==str(target/'web-dist')and mounts[0].get('RW')is False,
@@ -514,7 +613,8 @@ def verified_receipt(identity,receipt):
  response=decode(command(['/usr/bin/curl','--silent','--show-error','--fail','--max-time','10','http://127.0.0.1:28080/version.json'],timeout=15))
  require(response.get('version')==identity['version']and response.get('buildSha')==identity['sourceSha'],'PUBLIC_WEB_VERSION_MISMATCH')
  return{'healthy':True,'version':identity['version'],'sourceSha':identity['sourceSha'],
-        'imagesVerified':len(proofs),'webSourceVerified':True,'checkedAt':utc()}
+        'imagesVerified':len(proofs),'webSourceVerified':True,'checkedAt':utc(),
+        **({'pastExamPreflightBindingVerified':True}if exam_bound else{})}
 
 def receipt_time(receipt,key):
  value=receipt.get(key);require(isinstance(value,str),'RELEASE_RECEIPT_ORDER_UNCERTAIN')
@@ -710,11 +810,14 @@ def verify(h):
     ready.update(initialActivationReady=True,initialGateId=gate['gateId'],initialBundleBytes=gate['bundleBytes'],initialBundleSha256=gate['bundleSha256'])
    except Exception as error:ready['initialActivationCode']=str(error)if isinstance(error,Refused)else'INITIAL_GATE_INVALID'
   return{'status':'verified',**ready,'lastAttemptedVersion':ready['version']}
- value,_=current();attempt=read_state('last-attempt.json')
+ value,containers=current();attempt=read_state('last-attempt.json')
  try:healthy=ops.snapshot().get('healthy')is True
  except Exception:raise Refused('TARGET_UNHEALTHY')
  require(healthy,'TARGET_UNHEALTHY')
- return{'status':'verified','version':value['version'],'currentSourceSha':value['buildSha'],'lastAttemptedVersion':attempt.get('version',value['version']),'configValid':True,'healthy':True}
+ exam_expected=exam_expected_current(value,containers['api'])
+ if exam_expected is not None:verify_exam_binding(exam_expected)
+ return{'status':'verified','version':value['version'],'currentSourceSha':value['buildSha'],'lastAttemptedVersion':attempt.get('version',value['version']),'configValid':True,'healthy':True,
+        **({'pastExamPreflightBindingVerified':True}if exam_expected is not None else{})}
 def record(h):
  value,_=current();old=read_state('last-attempt.json')
  version_policy(h,value)
@@ -1063,9 +1166,13 @@ def deploy(h,stream):
  else:
   target.mkdir(mode=0o700);shutil.move(str(web),target/'web-dist');atomic(target/'manifest.json',(run_dir/'manifest.json').read_bytes())
  release_phase('candidate-preflight');candidate=candidate_preflight(h,m,target/'web-dist')
+ exam_binding=prepare_exam_binding(value,before,h,m,image_proofs)
  release_phase('api-shutdown-acceptance');shutdown_proof=api_shutdown_acceptance(h,m,image_proofs,before)
  previous=OVERRIDE.read_bytes()if OVERRIDE.exists()else None
  atomic(run_dir/'rollback-metadata.json',{'previousOverridePresent':previous is not None,'previousSourceSha':value['buildSha'],'snapshotId':snapshot_id})
+ if exam_binding is not None:
+  atomic(run_dir/'past-exam-preflight-binding.json',{'previous':exam_binding[0],'candidate':exam_binding[1]})
+  sync_directory(run_dir)
  if previous is not None:atomic(run_dir/'previous-compose.release.yaml',previous)
  stopped=False;switched=False;migration_started=False;migration_ok=False
  with admission_scope(h) as admission, ops.maintenance('ci-release-'+h['sourceSha'][:12],minutes=45):
@@ -1101,6 +1208,8 @@ def deploy(h,stream):
    migration(h,m);migration_ok=True
    release_phase('activate');operation=release_operation_phase(operation,'activation_started');switched=True;atomic(OVERRIDE,candidate);ops.preflight();up_four()
    release_phase('verify');operation=release_operation_phase(operation,'verification_started');verification=postflight(h,m,before,image_proofs)
+   if exam_binding is not None:
+    bind_exam_to_live(exam_binding[1],exam_binding[0]);verification['pastExamPreflightBindingVerified']=True
    verification['apiShutdownAcceptance']=shutdown_proof
    admission_release(admission)
    finish_liveness()
@@ -1122,6 +1231,7 @@ def deploy(h,stream):
     elif stopped:command(DOCKER+['start',before['api']['Id'],before['worker-general']['Id'],before['worker-ppt']['Id']],timeout=60)
     if stopped:verify_restored(value,before,recreated=switched)
     else:require(ops.snapshot().get('healthy')is True,'ROLLBACK_HEALTH_NOT_RESTORED')
+    if exam_binding is not None:bind_exam_to_live(exam_binding[0],exam_binding[1])
    except Exception as rollback_error:rollback_ok=False;rollback_cause=str(rollback_error)if isinstance(rollback_error,Refused)else type(rollback_error).__name__
    result={'status':'failed','code':'DEPLOY_FAILED_ROLLBACK_RESTORED'if rollback_ok else'DEPLOY_FAILED_ROLLBACK_INCOMPLETE','causeCode':str(error)if isinstance(error,Refused)else type(error).__name__,'rollbackCauseCode':rollback_cause,'phase':phase_before_rollback,'version':h['version'],'sourceSha':h['sourceSha'],'bundleBytes':h['bundleBytes'],'bundleSha256':h['bundleSha256'],'snapshotId':snapshot_id,'configurationRollbackSucceeded':rollback_ok,'databaseAutomaticallyRestored':False,'migrationStarted':migration_started,'migrationSucceeded':migration_ok,'manualDatabaseReviewRequired':migration_started,'failedAt':utc()}
    if force_intent:
