@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Restricted stdin deployment receiver for the Tencent Production host."""
+import base64
 import contextlib
 import datetime as dt
 import fcntl
@@ -205,6 +206,56 @@ def manifest(path,h):
   require(isinstance(item,dict)and set(item)=={'bytes','sha256'}and type(item['bytes'])is int and item['bytes']>0 and isinstance(item['sha256'],str)and re.fullmatch('[0-9a-f]{64}',item['sha256']),'MANIFEST_FILE_METADATA_REFUSED')
   f=path.parent/name;require(f.stat().st_size==item['bytes']and hash_file(f)==item['sha256'],'MANIFEST_FILE_HASH_MISMATCH')
  return m
+def desktop_ui_candidate(web,h,*,incoming=False):
+ # No code from the artifact executes on the host. A release without this
+ # directory is a pre-updater image and must remain recoverable.
+ directory=web/'desktop-ui'
+ if not directory.exists():return None
+ request=directory/'request.json'
+ require(request.is_file()and request.stat().st_size<=8192,'UI_REQUEST_MISSING')
+ raw=request.read_bytes();m=decode(raw)
+ require(isinstance(m,dict)and m.get('format')=='skzn-desktop-ui-v1'and
+         m.get('version')==h['version']and m.get('buildSha')==h['sourceSha']and
+         all(isinstance(m.get(k),str)and re.fullmatch('[a-f0-9]{64}',m[k])for k in('sha256','indexHash','storage'))and
+         type(m.get('bytes'))is int and 0<m['bytes']<=192*1024**2 and
+         type(m.get('indexBytes'))is int and 0<m['indexBytes']<=min(m['bytes'],2*1024**2),
+         'UI_SOURCE_MISMATCH')
+ pack=directory/(m['sha256']+'.pack')
+ allowed={request,pack}
+ if not incoming:allowed.add(directory/'manifest.json')
+ require(set(directory.iterdir())<=allowed and pack.is_file()and pack.stat().st_size==m['bytes']and
+         hash_file(pack)==m['sha256'],'UI_BUNDLE_MISMATCH')
+ with pack.open('rb')as f:
+  require(hashlib.sha256(f.read(m['indexBytes'])).hexdigest()==m['indexHash'],'UI_INDEX_MISMATCH')
+ require(desktop_ui_signer()==m.get('publicKey'),'UI_SIGNER_MISMATCH')
+ return raw
+
+def desktop_ui_signer():
+ key=OPS/'desktop-ui-ed25519.pem'
+ require(key.is_file(),'UI_SIGNER_MISSING');private(key)
+ public=command(['/usr/bin/openssl','pkey','-in',str(key),'-pubout','-outform','DER'],timeout=10)
+ require(len(public)==44 and public.startswith(bytes.fromhex('302a300506032b6570032100')),'UI_SIGNER_MISMATCH')
+ return base64.b64encode(public).decode()
+
+def publish_desktop_ui(web,expected):
+ # Stage never issues signatures. Only a healthy activated Web tree receives
+ # the signed pointer, as the final step inside the existing rollback boundary.
+ if expected is None:return
+ directory=web/'desktop-ui';request=directory/'request.json';target=directory/'manifest.json'
+ require(request.read_bytes()==expected,'UI_REQUEST_CHANGED')
+ key=OPS/'desktop-ui-ed25519.pem';private(key)
+ signature=command(['/usr/bin/openssl','pkeyutl','-sign','-rawin','-inkey',str(key),'-in',str(request)],timeout=10)
+ require(len(signature)==64,'UI_SIGNATURE_INVALID')
+ envelope=dict(payload=base64.b64encode(expected).decode(),signature=base64.b64encode(signature).decode())
+ data=json.dumps(envelope,separators=(',',':')).encode()
+ if target.exists():require(target.read_bytes()==data,'UI_SIGNATURE_COLLISION')
+ else:
+  atomic(target,data);target.chmod(0o644);sync_directory(directory)
+ served=command(['/usr/bin/curl','--silent','--show-error','--fail','--max-time','10','--max-filesize','16384',
+                 'http://127.0.0.1:28080/desktop-ui/manifest.json'],timeout=15)
+ require(served==data,'UI_PUBLIC_MANIFEST_MISMATCH')
+ return hashlib.sha256(data).hexdigest()
+
 def web_unpack(path,destination,h):
  destination.mkdir(mode=0o755);seen=set();total=0
  with gzip.open(path,mode='rb')as archive:
@@ -237,6 +288,8 @@ def web_unpack(path,destination,h):
   if re.search(pattern,source):environment_proved=True
  require(environment_proved,'WEB_PRODUCTION_ENVIRONMENT_MISMATCH')
  web_permissions(destination)
+ ui=desktop_ui_candidate(destination,h,incoming=True)
+ require(version.get('desktopUiSha256')==(decode(ui)['sha256']if ui else None),'UI_WEB_BINDING_MISMATCH')
  return{'files':len(seen),'bytes':total,'apiBase':'/api','version':version['version'],'buildSha':version['buildSha']}
 def web_permissions(destination):
  # Explicit chmod is required: receiver umask 077 intentionally protects all
@@ -612,7 +665,13 @@ def verified_receipt(identity,receipt):
   ops.codex_module().probe(ops.codex_context(),containers['api']['Id'],metadata['runtime'])
  response=decode(command(['/usr/bin/curl','--silent','--show-error','--fail','--max-time','10','http://127.0.0.1:28080/version.json'],timeout=15))
  require(response.get('version')==identity['version']and response.get('buildSha')==identity['sourceSha'],'PUBLIC_WEB_VERSION_MISMATCH')
+ if 'desktopUiSha256'in verification:
+  require(response.get('desktopUiSha256')==verification['desktopUiSha256'],'UI_WEB_BINDING_MISMATCH')
+  data=command(['/usr/bin/curl','--silent','--show-error','--fail','--max-time','10','--max-filesize','16384',
+                'http://127.0.0.1:28080/desktop-ui/manifest.json'],timeout=15)
+  require(hashlib.sha256(data).hexdigest()==verification.get('desktopUiManifestHash'),'UI_PUBLIC_MANIFEST_MISMATCH')
  return{'healthy':True,'version':identity['version'],'sourceSha':identity['sourceSha'],
+        **({'desktopUiSha256':verification['desktopUiSha256']}if 'desktopUiSha256'in verification else{}),
         'imagesVerified':len(proofs),'webSourceVerified':True,'checkedAt':utc(),
         **({'pastExamPreflightBindingVerified':True}if exam_bound else{})}
 
@@ -817,6 +876,7 @@ def verify(h):
  exam_expected=exam_expected_current(value,containers['api'])
  if exam_expected is not None:verify_exam_binding(exam_expected)
  return{'status':'verified','version':value['version'],'currentSourceSha':value['buildSha'],'lastAttemptedVersion':attempt.get('version',value['version']),'configValid':True,'healthy':True,
+        **({'desktopUiSigner':desktop_ui_signer()}if(OPS/'desktop-ui-ed25519.pem').exists()else{}),
         **({'pastExamPreflightBindingVerified':True}if exam_expected is not None else{})}
 def record(h):
  value,_=current();old=read_state('last-attempt.json')
@@ -1162,9 +1222,11 @@ def deploy(h,stream):
  if target.exists():
   require(target.resolve()==target and target.is_dir()and(target/'manifest.json').read_bytes()==(run_dir/'manifest.json').read_bytes(),'RELEASE_DIRECTORY_COLLISION')
   web_permissions(target/'web-dist')
+  require(desktop_ui_candidate(target/'web-dist',h)==desktop_ui_candidate(web,h),'UI_REUSE_MISMATCH')
   shutil.rmtree(web)
  else:
   target.mkdir(mode=0o700);shutil.move(str(web),target/'web-dist');atomic(target/'manifest.json',(run_dir/'manifest.json').read_bytes())
+ ui_request=desktop_ui_candidate(target/'web-dist',h)
  release_phase('candidate-preflight');candidate=candidate_preflight(h,m,target/'web-dist')
  exam_binding=prepare_exam_binding(value,before,h,m,image_proofs)
  release_phase('api-shutdown-acceptance');shutdown_proof=api_shutdown_acceptance(h,m,image_proofs,before)
@@ -1211,6 +1273,9 @@ def deploy(h,stream):
    if exam_binding is not None:
     bind_exam_to_live(exam_binding[1],exam_binding[0]);verification['pastExamPreflightBindingVerified']=True
    verification['apiShutdownAcceptance']=shutdown_proof
+   if ui_request is not None:
+    verification['desktopUiManifestHash']=publish_desktop_ui(target/'web-dist',ui_request)
+    verification['desktopUiSha256']=decode(ui_request)['sha256']
    admission_release(admission)
    finish_liveness()
    result={'status':'deployed','version':h['version'],'sourceSha':h['sourceSha'],'bundleBytes':h['bundleBytes'],'bundleSha256':h['bundleSha256'],'snapshotId':snapshot_id,'backupPolicy':'mac-direct-daily-no-pre-release-backup','verification':verification,'deployedAt':utc(),'sourceRepository':SOURCE,'apiShutdown':{'mode':'forced','approval':'claimed','requestAttempted':forced_requested,'stopConfirmed':stopped,'outcome':'confirmed','exitCode':137,'approvalId':forced['nonce']} if forced else {'mode':'graceful','exitCode':0}}
@@ -1269,7 +1334,9 @@ def stage(h,stream):
   for kind,item in m['images'].items():proofs[kind]=image_equivalence(decode(command(DOCKER+['image','inspect',item['tag']]))[0],configs[item['tag']],item,h)
  target=artifact_directory(h)
  if target.exists():
-  require(target.resolve()==target and target.is_dir()and(target/'manifest.json').read_bytes()==(run_dir/'manifest.json').read_bytes(),'RELEASE_DIRECTORY_COLLISION');web_permissions(target/'web-dist');shutil.rmtree(web)
+  require(target.resolve()==target and target.is_dir()and(target/'manifest.json').read_bytes()==(run_dir/'manifest.json').read_bytes(),'RELEASE_DIRECTORY_COLLISION');web_permissions(target/'web-dist')
+  require(desktop_ui_candidate(target/'web-dist',h)==desktop_ui_candidate(web,h),'UI_REUSE_MISMATCH')
+  shutil.rmtree(web)
  else:
   target.mkdir(mode=0o700);shutil.move(str(web),target/'web-dist');atomic(target/'manifest.json',(run_dir/'manifest.json').read_bytes())
  result={'status':'staged','sourceSha':h['sourceSha'],'version':h['version'],'transferTicket':h['transferTicket'],'bundleBytes':h['bundleBytes'],'bundleSha256':h['bundleSha256']}

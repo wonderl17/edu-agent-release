@@ -58,6 +58,19 @@ class BuildPreflightFailure(Failure):
     """Read-only capacity check refused before a build or release attempt."""
 
 
+def require_desktop_ui_signer(source, target):
+    # Check the public key before a build or attempt. No signing credentials in Actions or CNB.
+    marker = Path(source) / "apps/desktop/main/desktop-ui/contract.json"
+    if not marker.exists() and not marker.is_symlink():
+        return
+    if marker.resolve() != marker.absolute() or not marker.is_file() or marker.stat().st_size > 16384:
+        raise BuildPreflightFailure(41)
+    key = json.loads(marker.read_text()).get("publicKey")
+    if not isinstance(key, str) or not key or key != target.get("desktopUiSigner"):
+        status("Tencent Production: desktop UI signer is missing or incompatible.")
+        raise BuildPreflightFailure(44)
+
+
 def require_supported_build_backend(backend, source):
     if backend not in ("cnb", "cos"):
         raise UnsupportedBuildBackend(40)
@@ -698,6 +711,7 @@ def execute(env):
                     # images. Reject an opted-in source before recording an
                     # attempt or creating any deployment/transfer. Resume
                     # must continue to use its already-bound original package.
+                    require_desktop_ui_signer(source, target)
                     backend = env.get("TENCENT_BUILD_BACKEND") or "cnb"
                     if operation != "resume":
                         require_supported_build_backend(backend, source)
